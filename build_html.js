@@ -17,14 +17,21 @@ function lookupCeiling(rawName) {
   return ceilingMap[rawName.replace(/\s+/g, '')] || { ceiling: '미확인', source: '' };
 }
 
+// 천장고 근거 구분: pdf = 해당 단지 공고 PDF에서 수치 확인, news = 기사·웹에서 수치 확인, guess = 추정
+function ceilingBasis(source) {
+  if (source === 'PDF확인' || (source.startsWith('PDF확인') && source.includes('명시'))) return 'pdf';
+  if (source.startsWith('웹조사') || (source.startsWith('조사') && /명시|공동보도/.test(source))) return 'news';
+  return 'guess';
+}
+
 function ceilingBadge(ceiling, source) {
   const val   = parseFloat(ceiling);
   const is24  = val >= 2.4;
-  const isPDF = source.includes('PDF확인');
+  const basis = ceilingBasis(source);
   const color = is24 ? '#1a6b9e' : '#4a7c3f';
   const bg    = is24 ? '#dbeeff' : '#e8f5e2';
-  const star  = isPDF ? ' ★' : '';
-  const title = isPDF ? 'PDF 직접 확인' : source;
+  const star  = { pdf: ' ★', news: '', guess: '(추정)' }[basis];
+  const title = source;
   return `<span class="ceiling-badge" style="background:${bg};color:${color};padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;cursor:default;" title="${title}">${ceiling}${star}</span>`;
 }
 
@@ -39,6 +46,12 @@ function readAptList(filename) {
     });
 }
 
+// "2027년 10월" → 202710 (월 미정은 해당 연도 맨 뒤)
+function moveinKey(movein) {
+  const [year, month] = movein.match(/\d+/g) || [];
+  return (parseInt(year) || 9999) * 100 + (parseInt(month) || 99);
+}
+
 // 2026 + 2027 + 2028 + 2029 + 2030 합산 후 입주월 오름차순 정렬
 const aptList = [
   ...readAptList('apt_list_2026.txt'),
@@ -46,7 +59,7 @@ const aptList = [
   ...readAptList('apt_list_2028.txt'),
   ...readAptList('apt_list_2029.txt'),
   ...readAptList('apt_list_2030.txt'),
-].sort((a, b) => a.movein.localeCompare(b.movein, 'ko'));
+].sort((a, b) => moveinKey(a.movein) - moveinKey(b.movein));
 
 // 총 세대수
 const totalHH = aptList.reduce((s, a) => s + (parseInt(a.hh) || 0), 0);
@@ -111,7 +124,7 @@ const html = `<!DOCTYPE html>
     <span style="background:#dbeeff;color:#1a6b9e;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;">2.4m</span>
     <span style="background:#e8f5e2;color:#4a7c3f;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;">2.3m</span>
     &nbsp;|&nbsp;
-    <strong>★</strong> 표시 : 분양 안내 PDF에서 직접 확인한 수치 &nbsp;/&nbsp; 미표시 : 브랜드·시공사 기준 및 유사 단지 조사 기반 추정치이므로 실제와 다를 수 있습니다.
+    <strong>★</strong> 표시 : 입주자모집공고 PDF에서 직접 확인한 수치 &nbsp;/&nbsp; 표시 없음 : 기사·웹 조사로 확인한 수치 &nbsp;/&nbsp; (추정) : 확인되지 않은 추정치로 실제와 다를 수 있습니다.
   </p>
 
   <div class="search-bar">
@@ -160,8 +173,8 @@ const html = `<!DOCTYPE html>
     </select>
     <select id="filterCeil" onchange="filterTable()">
       <option value="">전체 천장고</option>
-      <option value="2.4m">천장고 2.4m</option>
-      <option value="2.3m">천장고 2.3m</option>
+      <option value="2.4m">천장고 2.4m 이상</option>
+      <option value="2.3m">천장고 2.3m대</option>
     </select>
     <input type="text" id="searchInput" placeholder="단지명 또는 위치 검색..." oninput="filterTable()">
   </div>
@@ -188,6 +201,8 @@ ${rows}
 <script>
   let sortCol = 2, sortDir = 1;
 
+  ${moveinKey.toString().replace(/\n/g, '\n  ')}
+
   function sortTable(col) {
     const ths = document.querySelectorAll('thead th');
     ths.forEach(th => th.className = '');
@@ -203,6 +218,7 @@ ${rows}
         bv = parseInt(bv.replace(/[^0-9]/g,'')) || 0;
         return (av - bv) * sortDir;
       }
+      if (col === 2) return (moveinKey(av) - moveinKey(bv)) * sortDir;
       return av.localeCompare(bv, 'ko') * sortDir;
     });
     rows.forEach(r => tbody.appendChild(r));
@@ -231,7 +247,7 @@ ${rows}
       const mv   = r.cells[2].textContent;
       const ch   = r.cells[4] ? r.cells[4].textContent.trim() : '';
       const chVal = parseFloat(ch);
-      const ceilMatch = !ceil || (ceil === '2.4m' ? chVal >= 2.4 : ch.includes(ceil));
+      const ceilMatch = !ceil || (ceil === '2.4m' ? chVal >= 2.4 : chVal < 2.4);
       const show = (!kw     || loc.toLowerCase().includes(kw) || nm.toLowerCase().includes(kw))
                 && (!year   || mv.startsWith(year))
                 && (!mon    || mv.endsWith(mon))

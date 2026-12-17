@@ -7,26 +7,29 @@ const https = require('https');
 const fs    = require('fs');
 const path  = require('path');
 
-// 전국 시/도 코드 (area=0 이 전체가 아닐 경우 개별 코드로 수집)
-const SIDO_CODES = [
-  { code: '11', name: '서울'  },
-  { code: '41', name: '경기'  },
-  { code: '28', name: '인천'  },
-  { code: '42', name: '강원'  },
-  { code: '43', name: '충북'  },
-  { code: '44', name: '충남'  },
-  { code: '30', name: '대전'  },
-  { code: '47', name: '경북'  },
-  { code: '48', name: '경남'  },
-  { code: '27', name: '대구'  },
-  { code: '26', name: '부산'  },
-  { code: '31', name: '울산'  },
-  { code: '45', name: '전북'  },
-  { code: '46', name: '전남'  },
-  { code: '29', name: '광주'  },
-  { code: '50', name: '제주'  },
-  { code: '36', name: '세종'  },
-];
+// 링크의 지역 필터와 같은 지역명
+const REGIONS = ['서울','경기','인천','강원','충북','충남','대전','경북','경남','대구','부산','울산','전북','전남','광주','제주','세종'];
+const GWANGJU_GU = ['동구','서구','남구','북구','광산구'];
+
+// asil이 주소를 비워서 주는 단지의 주소 보완
+const ADDR_FALLBACK = {
+  '김제검산예다음':             '전북 김제시',
+  '성남금토A4 신혼희망타운':    '경기 성남시 수정구 금토동',
+  '세종5-1양우내안애아스펜':    '세종',
+};
+
+// asil이 같은 단지를 이름만 다르게 두 번 주는 경우 제외할 쪽 (전주인후마루힐센트럴과 동일 단지)
+const DUPLICATES = new Set(['전주인후동마루힐센트럴']);
+
+// asil은 광주·전남을 "전남광주"로 합쳐서 주므로 광주 5개 구는 "광주", 나머지는 "전남"으로 되돌린다
+function normalizeAddr(rawAddr, name) {
+  const addr = (rawAddr || '').trim() || ADDR_FALLBACK[name] || '';
+  const [sido, ...rest] = addr.split(/\s+/);
+  if (sido === '전남광주') {
+    return [GWANGJU_GU.includes(rest[0]) ? '광주' : '전남', ...rest].join(' ');
+  }
+  return addr.replace(/^세종시/, '세종');
+}
 
 function get(url) {
   return new Promise((resolve, reject) => {
@@ -51,50 +54,56 @@ function get(url) {
   });
 }
 
-async function fetchSidoYear(code, name, year) {
+// 지역코드는 행정구역 개편 때 바뀌므로(강원 42→51, 전북 45→52, 광주 29·전남 46→12)
+// 코드별로 나누지 않고 area를 비워 전국을 한 번에 조회한다
+async function fetchAllForYear(year) {
   const qs = new URLSearchParams({
-    area: code,
+    area: '',
     order: 'movein_yyyymm',
     orderby: 'asc',
     sY: String(year), sM: '1',
     eY: String(year), eM: '12',
   });
   const res = await get(`/app/data/data_movein.jsp?${qs}`);
-  if (res.status !== 200) throw new Error(`${name} HTTP ${res.status}`);
-
-  let json;
-  try { json = JSON.parse(res.data); } catch { return []; }
+  if (res.status !== 200) throw new Error(`${year}년 HTTP ${res.status}`);
+  const json = JSON.parse(res.data);
   const list = Array.isArray(json) ? json : (json.list || json.data || []);
 
-  return list.map(item => ({
-    region: name,
-    addr:      (item.addr  || '').trim(),
-    name:      (item.name  || '').trim(),
-    movein:    (item.movein || '').trim(),
-    household: String(item.household || '0').replace(/[^0-9]/g, ''),
-  })).filter(r => r.name && r.movein);
-}
-
-async function fetchAllForYear(year) {
-  const all = [];
-  for (const sido of SIDO_CODES) {
-    try {
-      const rows = await fetchSidoYear(sido.code, sido.name, year);
-      console.log(`  [${year}] ${sido.name}: ${rows.length}개`);
-      all.push(...rows);
-    } catch (e) {
-      console.warn(`  [${year}] ${sido.name} 실패: ${e.message}`);
-    }
-    await new Promise(r => setTimeout(r, 300));
-  }
-  // 중복 제거
   const seen = new Set();
-  return all.filter(r => {
+  const rows = list.map(item => {
+    const name = (item.name || '').trim();
+    const addr = normalizeAddr(item.addr, name);
+    return {
+      region: addr.split(' ')[0],
+      addr, name,
+      movein:    (item.movein || '').trim(),
+      household: String(item.household || '0').replace(/[^0-9]/g, ''),
+    };
+  }).filter(r => {
     const key = `${r.name}|${r.movein}`;
-    if (seen.has(key)) return false;
+    if (!r.name || !r.movein || DUPLICATES.has(r.name) || seen.has(key)) return false;
     seen.add(key);
     return true;
   }).sort((a, b) => a.movein.localeCompare(b.movein, 'ko'));
+
+  for (const region of REGIONS) {
+    console.log(`  [${year}] ${region}: ${rows.filter(r => r.region === region).length}개`);
+  }
+  for (const r of rows.filter(r => !REGIONS.includes(r.region))) {
+    console.warn(`::warning::[${year}] 지역을 알 수 없는 단지: ${r.name} (주소: "${r.addr}")`);
+  }
+  return rows;
+}
+
+// 기존에 있던 지역이 통째로 사라지거나 건수가 급감하면 저장하지 않고 중단한다
+function assertNoLoss(year, rows, filename) {
+  const file = path.join(__dirname, filename);
+  if (!fs.existsSync(file)) return;
+  const old = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => (l.split('|')[1] || '').split(' ')[0]);
+  const lost = REGIONS.filter(g => old.filter(o => o === g).length >= 3 && !rows.some(r => r.region === g));
+  if (lost.length || rows.length < old.length * 0.8) {
+    throw new Error(`${year}년 데이터 누락 의심 (기존 ${old.length}개 → ${rows.length}개, 사라진 지역: ${lost.join(', ') || '없음'}) - 기존 데이터 유지`);
+  }
 }
 
 async function main() {
@@ -102,6 +111,7 @@ async function main() {
 
   // 2027 수집 → apt_list.txt
   const data2027 = await fetchAllForYear(2027);
+  assertNoLoss(2027, data2027, 'apt_list.txt');
   const csv2027 = ['"region","addr","name","movein","movein_ym","household"'];
   for (const r of data2027) {
     const ym = r.movein.replace(/[^0-9]/g, '').padEnd(6, '0');
@@ -114,6 +124,7 @@ async function main() {
 
   // 2028 수집 → apt_list_2028.txt
   const data2028 = await fetchAllForYear(2028);
+  assertNoLoss(2028, data2028, 'apt_list_2028.txt');
   const csv2028 = ['"region","addr","name","movein","movein_ym","household"'];
   for (const r of data2028) {
     const ym = r.movein.replace(/[^0-9]/g, '').padEnd(6, '0');
